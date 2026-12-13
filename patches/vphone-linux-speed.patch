@@ -1,0 +1,72 @@
+diff --git a/build.sh b/build.sh
+index 6bc02b4..b9adc6b 100755
+--- a/build.sh
++++ b/build.sh
+@@ -18,9 +18,28 @@ echo "== QEMU"
+ # without them: configure afresh whenever the header's contents change.
+ hdr=reims-vgpu/target/dist-vulkan/include/reims_vgpu.h
+ hdr_sum=$(sha256sum "$hdr" | cut -d' ' -f1)
++# The vCPU threads spend about half their time in QEMU's own C (softmmu TLB refills, page-table
++# walks, NEON/crypto helpers) and half in translated code, so the compiler's work on QEMU itself
++# shows directly in guest speed. Default: a release build, -O3 tuned for this host's CPU, LTO, and
++# no PIE (direct calls from translated code into the helpers, no GOT/PLT indirections).
++#   QEMU_OPT=0           QEMU's own defaults (debug build type, -O2, PIE, no LTO)
++#   QEMU_MARCH=x86-64-v3 a CPU baseline instead of "native" (a binary to copy to other machines)
++QEMU_OPT=${QEMU_OPT:-1}
++QEMU_MARCH=${QEMU_MARCH:-native}
++opt_flags=()
++if [ "$QEMU_OPT" = 1 ]; then
++  march=(-march="$QEMU_MARCH")
++  [ "$QEMU_MARCH" = native ] && march+=(-mtune=native)
++  opt_flags=(-Dbuildtype=release --enable-lto --disable-pie
++             "--extra-cflags=-O3 ${march[*]} -fno-plt -fno-semantic-interposition")
++fi
++opt_sum=$(printf '%s\n' "${opt_flags[@]}" | sha256sum | cut -d' ' -f1)
+ if [ -f qemu/build/build.ninja ] && [ "$(cat qemu/build/.reims-header-sum 2>/dev/null)" != "$hdr_sum" ]; then
+   echo "   reims_vgpu.h changed: configuring QEMU afresh"
+   rm -rf -- qemu/build
++elif [ -f qemu/build/build.ninja ] && [ "$(cat qemu/build/.vphone-opt-sum 2>/dev/null)" != "$opt_sum" ]; then
++  echo "   optimization flags changed (QEMU_OPT=$QEMU_OPT QEMU_MARCH=$QEMU_MARCH): configuring QEMU afresh"
++  rm -rf -- qemu/build
+ fi
+ if [ ! -f qemu/build/build.ninja ]; then
+   mkdir -p qemu/build
+@@ -28,8 +47,9 @@ if [ ! -f qemu/build/build.ninja ]; then
+     PKG_CONFIG_PATH="$PWD/../../reims-vgpu/target/dist-vulkan/lib/pkgconfig" ../configure \
+       --target-list=aarch64-softmmu --enable-pvg --enable-lzfse --enable-slirp \
+       --enable-libssh --enable-zstd --enable-nettle --enable-gnutls --enable-gtk --enable-sdl \
+-      --disable-werror --disable-qom-cast-debug)
++      --disable-werror --disable-qom-cast-debug "${opt_flags[@]}")
+   echo "$hdr_sum" > qemu/build/.reims-header-sum
++  echo "$opt_sum" > qemu/build/.vphone-opt-sum
+ fi
+ # QEMU links reims-vgpu statically and ninja may miss a new archive: always relink.
+ rm -f qemu/build/qemu-system-aarch64
+diff --git a/run-vphone.sh b/run-vphone.sh
+index bfafa7c..07c8bfb 100755
+--- a/run-vphone.sh
++++ b/run-vphone.sh
+@@ -46,7 +46,14 @@ machine="vresearch101,ecid=$ecid,sep-rom=$VM/$seprom_name"
+ if [ "${ACCEL:-tcg}" = kvm ]; then
+   accel=(-accel kvm,kernel-irqchip=off)
+ else
+-  accel=(-accel "tcg,tb-size=${TB_SIZE:-2048}")
++  # Below 12 GiB of host RAM the 2 GiB cache plus the guest's RAM pushes the host into swap, which
++  # costs far more than the extra retranslation a 1 GiB cache causes: halve it there.
++  if [ -z "${TB_SIZE:-}" ]; then
++    host_mb=$(( $(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || echo 16777216) / 1024 ))
++    TB_SIZE=2048
++    [ "$host_mb" -lt 12288 ] && TB_SIZE=1024
++  fi
++  accel=(-accel "tcg,tb-size=$TB_SIZE")
+ fi
+ # A VM dir with a Disk.qcow2 (an overlay over Disk.img, `qemu-img create -f qcow2 -F raw -b ...`)
+ # writes the guest's disk there and leaves Disk.img untouched: the firmware reads Disk.img
+@@ -60,6 +67,7 @@ else
+ fi
+ args=(
+   "${accel[@]}"
++  -name "vphone-${CID:-0},debug-threads=on"
+   -smp "$SMP,maxcpus=$((SMP + 1))" -m "$MEM"
+   -bios "$VM/$rom_name"
+   # nvram.bin is Virtualization.framework aux storage: a 16 KiB header, then
