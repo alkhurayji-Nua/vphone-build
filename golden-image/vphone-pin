@@ -1,0 +1,12 @@
+#!/bin/bash
+# Pin each phone's QEMU threads: vCPU n alone on physical core n (cpus 0-7, one hyper-thread per core);
+# GPU and helper threads on the sibling hyper-threads (8-15). Re-applied every 5 s (new QEMU, new threads).
+# Install: /usr/local/sbin/vphone-pin (+ /usr/local/bin). Needs vphone-linux/tools/pin-threads.sh from the checkout.
+export VCPU_CORES="${VCPU_CORES:-0 1 2 3 4 5 6 7}" GPU_CPUS="${GPU_CPUS:-8-15}" OTHER_CPUS="${OTHER_CPUS:-8-15}"
+CHECKOUT="${VPHONE_CHECKOUT:-/home/vphone/vphone-linux}"
+while true; do
+  for p in $(pgrep -x qemu-system-aar); do
+    "$CHECKOUT/tools/pin-threads.sh" "$p" 2>/dev/null
+  done
+  sleep 5
+done

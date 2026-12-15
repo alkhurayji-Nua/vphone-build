@@ -5,7 +5,10 @@ My build of [vphone-linux](https://github.com/YahiaAngelo/vphone-linux) (virtual
 | | |
 |---|---|
 | `patches/vphone-linux-speed.patch` | Faster QEMU build (`build.sh`) and a RAM-aware translation cache (`run-vphone.sh`) |
+| `patches/qemu-apple-gfx-frame-socket.patch` | QEMU display stream: the newest frame to a unix socket (`VPHONE_FRAME_SOCK`), for the hub's live view |
+| `pgo/build-pgo.sh` | Profile-guided QEMU build (section 2) as a script |
 | `no-gpu/` | Patched Mesa lavapipe, to run the phone on a machine without a GPU |
+| `golden-image/` | How the Google Cloud golden image is put together, from QEMU to a VM the hub can deploy |
 
 Tested on vphone-linux `5c4e0ec` (upstream `main` as of 2026-12-13), Fedora 44, x86_64.
 
@@ -40,7 +43,14 @@ Then create a phone as usual:
 ./setup/create-vm.sh
 ```
 
+## 1b. Frame stream (live view)
+
+`patches/qemu-apple-gfx-frame-socket.patch` is for vphone-linux's `qemu` submodule (`qemu-vphone`, commit `be35519d2e`): `git -C ~/vphone-linux/qemu apply ~/vphone-build/patches/qemu-apple-gfx-frame-socket.patch`, then rebuild. With `VPHONE_FRAME_SOCK=/path/frames.sock` set, QEMU listens on that unix socket (`<path>.<n>` for display n; mode 0600). A client sends one byte for each frame it wants; QEMU waits for a frame newer than the last it sent (1 s at most), renders it on its own thread without the main loop and replies with a header of `u32 magic 'VFR1', u32 width, u32 height, u32 stride, u64 guest presents, u64 0`, then `height` rows of `stride` bytes of BGRA8. Unset, nothing changes. The hub's engine is the client (vphone-fleet `engine.py`).
+
 ## 2. Optional: profile-guided build (PGO)
+
+`pgo/build-pgo.sh gen` and `pgo/build-pgo.sh use` do steps 1 and 3 below (untested as a script; same flags as the by-hand build).
+
 
 About the same gain again on top of `-O3`/LTO. I did this by hand. These are the steps and flags, not a script. Run them from `~/vphone-linux/qemu` with the same `PKG_CONFIG_PATH` that `build.sh` uses for reims-vgpu.
 

@@ -1,0 +1,285 @@
+diff --git a/hw/display/apple-gfx.c b/hw/display/apple-gfx.c
+index e357db87d3..de7c03d6a8 100644
+--- a/hw/display/apple-gfx.c
++++ b/hw/display/apple-gfx.c
+@@ -33,6 +33,10 @@
+ #include "apple-gfx.h"
+ #include "apple-gfx-density.h"
+ #include "trace.h"
++#include <poll.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
+ 
+ static const AppleGFXDisplayMode apple_gfx_default_modes[] = {
+     { 1920, 1080, 60 },
+@@ -236,6 +240,221 @@ static const GraphicHwOps apple_gfx_fb_ops = {
+     .gfx_update_async = true,
+ };
+ 
++
++/* ------ Frame stream: the newest frame to a unix socket, off the BQL ------ */
++
++/*
++ * A viewer that wants every frame the guest draws, not a screendump's few: a
++ * thread of its own listens on a unix socket (VPHONE_FRAME_SOCK, the first
++ * display's; "<path>.<n>" for display n). A client sends one byte for each
++ * frame it wants. The thread then waits for the guest to present a frame
++ * newer than the last it sent (1 s at most, then it sends the current one),
++ * renders it with its own frame target and reads it back, and writes
++ *   u32 magic 'VFR1', u32 width, u32 height, u32 stride, u64 guest presents,
++ *   u64 0, then height rows of stride bytes of BGRA8.
++ * Nothing here takes the BQL or the main loop's attention, and a frame is
++ * rendered only when the client asked for it, so the guest pays for the
++ * renders the viewer uses and no more.
++ */
++#define APPLE_GFX_STREAM_MAGIC 0x31524656 /* "VFR1" */
++
++typedef struct AppleGFXStream {
++    AppleGFXDisplay *d;
++    int listen_fd;
++    QemuMutex lock;
++    QemuCond cond;
++    uint64_t new_seq; /* lock protected: guest presents seen */
++} AppleGFXStream;
++
++static void apple_gfx_stream_notify(AppleGFXDisplay *d)
++{
++    AppleGFXStream *st = d->stream;
++
++    if (st) {
++        qemu_mutex_lock(&st->lock);
++        st->new_seq++;
++        qemu_cond_signal(&st->cond);
++        qemu_mutex_unlock(&st->lock);
++    }
++}
++
++static bool apple_gfx_stream_write_all(int fd, const void *buf, size_t len)
++{
++    const uint8_t *p = buf;
++    int flags = 0;
++
++#ifdef MSG_NOSIGNAL
++    flags = MSG_NOSIGNAL;
++#endif
++    while (len) {
++        ssize_t n = send(fd, p, len, flags);
++        if (n < 0 && errno == EINTR) {
++            continue;
++        }
++        if (n <= 0) {
++            return false;
++        }
++        p += n;
++        len -= n;
++    }
++    return true;
++}
++
++static void *apple_gfx_stream_thread(void *opaque)
++{
++    AppleGFXStream *st = opaque;
++    AppleGFXDisplay *d = st->d;
++    RvgFrameTarget *target = NULL;
++    uint32_t tw = 0, th = 0;
++    uint8_t *pixels = NULL;
++    size_t pixels_len = 0;
++    uint64_t sent_seq = 0;
++    int cfd = -1;
++
++    for (;;) {
++        struct pollfd pfd;
++        uint8_t req;
++        uint64_t seq, guest = 0;
++        uint32_t w, h;
++        uint32_t hdr[8];
++        RvgFrame *frame;
++        RvgStatus status;
++        bool ok;
++
++        if (cfd < 0) {
++            pfd = (struct pollfd){ .fd = st->listen_fd, .events = POLLIN };
++            if (poll(&pfd, 1, 1000) > 0) {
++                struct timeval tv = { .tv_sec = 5 };
++
++                cfd = accept(st->listen_fd, NULL, NULL);
++                if (cfd >= 0) {
++                    qemu_set_cloexec(cfd);
++                    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++                    sent_seq = 0;
++                }
++            }
++            continue;
++        }
++
++        /* One request byte per frame wanted. */
++        pfd = (struct pollfd){ .fd = cfd, .events = POLLIN };
++        if (poll(&pfd, 1, 1000) <= 0) {
++            continue;
++        }
++        if (read(cfd, &req, 1) != 1) {
++            close(cfd);
++            cfd = -1;
++            continue;
++        }
++
++        /* A frame newer than the last sent, or the current one after 1 s. */
++        qemu_mutex_lock(&st->lock);
++        if (st->new_seq == sent_seq) {
++            qemu_cond_timedwait(&st->cond, &st->lock, 1000);
++        }
++        seq = st->new_seq;
++        qemu_mutex_unlock(&st->lock);
++        sent_seq = seq;
++
++        w = qatomic_read(&d->stream_w);
++        h = qatomic_read(&d->stream_h);
++        ok = false;
++        if (w && h) {
++            if (!target || w != tw || h != th) {
++                RvgFrameTargetConfig tc = {
++                    .struct_size = sizeof(tc),
++                    .width = w,
++                    .height = h,
++                    .format = RVG_PIXEL_FORMAT_BGRA8_UNORM,
++                };
++
++                rvg_frame_target_release(target);
++                target = NULL;
++                if (rvg_frame_target_create(d->state->pgdev, &tc, &target) ==
++                    RVG_OK) {
++                    tw = w;
++                    th = h;
++                    g_free(pixels);
++                    pixels_len = (size_t)w * 4 * h;
++                    pixels = g_malloc(pixels_len);
++                } else {
++                    target = NULL;
++                }
++            }
++            if (target) {
++                status = rvg_display_encode_frame(d->pgdisp, target, NULL,
++                                                  &frame);
++                if (status == RVG_OK) {
++                    rvg_frame_commit(frame);
++                    rvg_frame_wait(frame);
++                    rvg_frame_release(frame);
++                    ok = rvg_frame_target_read_pixels(target, pixels,
++                                                      (size_t)tw * 4,
++                                                      pixels_len) == RVG_OK;
++                }
++            }
++        }
++        rvg_display_present_counts(d->pgdisp, &guest, NULL);
++        memset(hdr, 0, sizeof(hdr));
++        hdr[0] = APPLE_GFX_STREAM_MAGIC;
++        hdr[1] = ok ? tw : 0;
++        hdr[2] = ok ? th : 0;
++        hdr[3] = ok ? tw * 4 : 0;
++        memcpy(&hdr[4], &guest, sizeof(guest));
++        if (!apple_gfx_stream_write_all(cfd, hdr, sizeof(hdr)) ||
++            (ok && !apple_gfx_stream_write_all(cfd, pixels, pixels_len))) {
++            close(cfd);
++            cfd = -1;
++        }
++    }
++    return NULL;
++}
++
++static void apple_gfx_stream_start(AppleGFXDisplay *d, uint32_t index)
++{
++    const char *base = getenv("VPHONE_FRAME_SOCK");
++    AppleGFXStream *st;
++    struct sockaddr_un addr = { .sun_family = AF_UNIX };
++    QemuThread thread;
++    g_autofree char *path = NULL;
++
++    if (!base || !*base) {
++        return;
++    }
++    path = index ? g_strdup_printf("%s.%u", base, index) : g_strdup(base);
++    if (strlen(path) >= sizeof(addr.sun_path)) {
++        qemu_log_mask(LOG_GUEST_ERROR, "apple-gfx: frame socket path too "
++                      "long: %s\n", path);
++        return;
++    }
++    strcpy(addr.sun_path, path);
++
++    st = g_new0(AppleGFXStream, 1);
++    st->d = d;
++    qemu_mutex_init(&st->lock);
++    qemu_cond_init(&st->cond);
++    st->listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
++    if (st->listen_fd < 0) {
++        g_free(st);
++        return;
++    }
++    qemu_set_cloexec(st->listen_fd);
++    unlink(path);
++    if (bind(st->listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
++        listen(st->listen_fd, 1) < 0) {
++        qemu_log_mask(LOG_GUEST_ERROR, "apple-gfx: frame socket %s: %s\n",
++                      path, strerror(errno));
++        close(st->listen_fd);
++        g_free(st);
++        return;
++    }
++    chmod(path, 0600);
++    d->stream = st;
++    qemu_thread_create(&thread, "gfx-stream", apple_gfx_stream_thread, st,
++                       QEMU_THREAD_DETACHED);
++    error_report("apple-gfx: frame stream on %s", path);
++}
++
+ /* ------ Mouse cursor and display mode setting ------ */
+ 
+ static void set_mode(AppleGFXDisplay *d, uint32_t width, uint32_t height)
+@@ -273,6 +492,8 @@ static void set_mode(AppleGFXDisplay *d, uint32_t width, uint32_t height)
+     }
+ 
+     dpy_gfx_replace_surface(d->con, d->surface);
++    qatomic_set(&d->stream_w, width);
++    qatomic_set(&d->stream_h, height);
+ }
+ 
+ static void update_cursor(AppleGFXDisplay *d)
+@@ -716,6 +937,7 @@ static void apple_gfx_new_frame_cb(void *ctx)
+     AppleGFXDisplay *d = ctx;
+ 
+     trace_apple_gfx_new_frame();
++    apple_gfx_stream_notify(d);
+     aio_bh_schedule_oneshot(qemu_get_aio_context(), new_frame_handler_bh, d);
+ }
+ 
+@@ -1121,6 +1343,10 @@ bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
+                                                          &s->displays[i]);
+     }
+ 
++    for (i = 0; i < s->num_displays; i++) {
++        apple_gfx_stream_start(&s->displays[i], i);
++    }
++
+     /* App Nap would slow the VM while no window of QEMU's is seen. */
+     apple_gfx_activity_begin();
+     s->holds_activity = true;
+diff --git a/hw/display/apple-gfx.h b/hw/display/apple-gfx.h
+index c7d4d60d29..2eb44896de 100644
+--- a/hw/display/apple-gfx.h
++++ b/hw/display/apple-gfx.h
+@@ -47,6 +47,15 @@ typedef struct AppleGFXDisplay {
+     /* Until then, on QEMU_CLOCK_REALTIME, a listener shows the surface */
+     int64_t watched_until_ms;
+     bool cursor_show;
++
++    /*
++     * The frame stream (VPHONE_FRAME_SOCK): a thread that renders the newest
++     * frame on request and sends it down a unix socket, never taking the
++     * BQL. stream_w and stream_h follow the surface, read atomically.
++     */
++    struct AppleGFXStream *stream;
++    uint32_t stream_w;
++    uint32_t stream_h;
+ } AppleGFXDisplay;
+ 
+ /* Callbacks' work for the BQL, in the order the callbacks came. */

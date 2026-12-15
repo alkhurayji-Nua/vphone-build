@@ -1,0 +1,7 @@
+[Unit]
+Description=Pin vphone QEMU threads to physical cores
+[Service]
+ExecStart=/usr/local/sbin/vphone-pin
+Restart=always
+[Install]
+WantedBy=multi-user.target
