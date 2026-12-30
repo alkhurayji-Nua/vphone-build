@@ -7,7 +7,8 @@
 #
 # Same configure flags as vphone-linux's build.sh (checked against 5c4e0ec) plus the speed flags of
 # patches/vphone-linux-speed.patch. Run vphone-linux's ./build.sh once first: it builds reims-vgpu, which this links.
-# Not tested as a script. The binary it replaces came from these exact flags, run by hand on 2026-12-09/10.
+# Run as a script for vphone-golden-nogpu-v3 on 2026-12-30 (gen, training, use, on c4d-highcpu-32 / EPYC 9B45).
+# The earlier binary came from these exact flags, run by hand on 2026-12-09/10.
 set -euo pipefail
 MODE=${1:?usage: build-pgo.sh gen|use}
 VPHONE_LINUX=${VPHONE_LINUX:-$HOME/vphone-linux}
@@ -32,4 +33,7 @@ PKG_CONFIG_PATH="$VPHONE_LINUX/reims-vgpu/target/dist-vulkan/lib/pkgconfig" ../c
 rm -f qemu-system-aarch64     # reims-vgpu is linked statically and ninja may miss a new archive
 ninja qemu-system-aarch64
 echo "== done: $B/qemu-system-aarch64"
-[ "$MODE" = gen ] && echo "Next: QEMU=$B/qemu-system-aarch64 ./run-vphone.sh ..., use the phone, shut it down cleanly, then: $0 use"
+# An if, not `[ ... ] && echo`: as the script's last command that would return 1 in use mode (a good build, exit 1).
+if [ "$MODE" = gen ]; then
+  echo "Next: QEMU=$B/qemu-system-aarch64 ./run-vphone.sh ..., use the phone, shut it down cleanly, then: $0 use"
+fi

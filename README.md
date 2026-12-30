@@ -49,7 +49,7 @@ Then create a phone as usual:
 
 ## 2. Optional: profile-guided build (PGO)
 
-`pgo/build-pgo.sh gen` and `pgo/build-pgo.sh use` do steps 1 and 3 below (untested as a script; same flags as the by-hand build).
+`pgo/build-pgo.sh gen` and `pgo/build-pgo.sh use` do steps 1 and 3 below (same flags as the by-hand build; used as a script for the 2026-12-30 golden image).
 
 
 About the same gain again on top of `-O3`/LTO. I did this by hand. These are the steps and flags, not a script. Run them from `~/vphone-linux/qemu` with the same `PKG_CONFIG_PATH` that `build.sh` uses for reims-vgpu.
